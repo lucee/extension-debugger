@@ -98,7 +98,21 @@ jobs:
       - name: Extract version number
         id: extract-version
         run: |
-          VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+          set -euo pipefail
+          VERSION=""
+          for i in 1 2 3; do
+            if VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout) && [ -n "$VERSION" ]; then
+              break
+            fi
+            echo "mvn help:evaluate failed (attempt $i), retrying without -q so the error is visible" >&2
+            mvn help:evaluate -Dexpression=project.version || true
+            VERSION=""
+            sleep $(( i * 5 ))
+          done
+          if [ -z "$VERSION" ]; then
+            echo "mvn help:evaluate failed after 3 attempts" >&2
+            exit 1
+          fi
           echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Version: $VERSION"
 
