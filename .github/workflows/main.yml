@@ -101,11 +101,11 @@ jobs:
           set -euo pipefail
           VERSION=""
           for i in 1 2 3; do
-            if VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout) && [ -n "$VERSION" ]; then
+            if VERSION=$(timeout 90 mvn help:evaluate -Dexpression=project.version -q -DforceStdout) && [ -n "$VERSION" ]; then
               break
             fi
-            echo "mvn help:evaluate failed (attempt $i), retrying without -q so the error is visible" >&2
-            mvn help:evaluate -Dexpression=project.version || true
+            echo "mvn help:evaluate failed or timed out (attempt $i), retrying without -q so the error is visible" >&2
+            timeout 90 mvn help:evaluate -Dexpression=project.version || true
             VERSION=""
             sleep $(( i * 5 ))
           done
