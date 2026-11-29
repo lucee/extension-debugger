@@ -210,15 +210,7 @@ jobs:
 
       - name: Download Lucee ${{ matrix.lucee }} JAR
         run: |
-          LUCEE_FILENAME=$(curl -s "https://update.lucee.org/rest/update/provider/latest/${{ matrix.lucee_query }}/filename")
-          LUCEE_FILENAME=$(echo "$LUCEE_FILENAME" | tr -d '"')
-          if [ -z "$LUCEE_FILENAME" ] || [[ "$LUCEE_FILENAME" == *"error"* ]]; then
-            echo "ERROR: Could not get Lucee filename from update API"
-            exit 1
-          fi
-          LUCEE_URL="https://cdn.lucee.org/$LUCEE_FILENAME"
-          echo "Downloading Lucee from: $LUCEE_URL"
-          curl -L -f -o lucee.jar "$LUCEE_URL"
+          python3 scripts/resolve-lucee-jar.py --query "${{ matrix.lucee_query }}" --download lucee.jar
           if ! unzip -t lucee.jar > /dev/null 2>&1; then
             echo "ERROR: Downloaded JAR is corrupt!"
             exit 1
@@ -441,15 +433,7 @@ jobs:
 
       - name: Download Lucee ${{ matrix.lucee }} JAR
         run: |
-          LUCEE_FILENAME=$(curl -s "https://update.lucee.org/rest/update/provider/latest/${{ matrix.lucee_query }}/filename")
-          LUCEE_FILENAME=$(echo "$LUCEE_FILENAME" | tr -d '"')
-          if [ -z "$LUCEE_FILENAME" ] || [[ "$LUCEE_FILENAME" == *"error"* ]]; then
-            echo "ERROR: Could not get Lucee filename from update API"
-            exit 1
-          fi
-          LUCEE_URL="https://cdn.lucee.org/$LUCEE_FILENAME"
-          echo "Downloading Lucee from: $LUCEE_URL"
-          curl -L -f -o lucee.jar "$LUCEE_URL"
+          python3 scripts/resolve-lucee-jar.py --query "${{ matrix.lucee_query }}" --download lucee.jar
           if ! unzip -t lucee.jar > /dev/null 2>&1; then
             echo "ERROR: Downloaded JAR is corrupt!"
             exit 1
