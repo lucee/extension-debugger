@@ -655,7 +655,25 @@ jobs:
           echo "MAVEN_USERNAME length: ${#MAVEN_USERNAME}"
 
       - name: Deploy extension to Maven Central
-        run: mvn -B -e clean deploy -Dgoal=deploy -DperformRelease=true --settings maven-settings.xml
+        run: |
+          set -euo pipefail
+          VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+          if [ -z "$VERSION" ]; then
+            echo "::error::no version for the Maven publish step"; exit 1
+          fi
+          if [[ "$VERSION" == *-SNAPSHOT ]]; then
+            echo "------- Maven Deploy snapshot $VERSION to the Central snapshot repository -------"
+            mvn -B -e clean deploy -Dgoal=deploy -DperformRelease=true --settings maven-settings.xml
+          elif [[ "$VERSION" =~ -(RC|BETA|ALPHA)$ ]]; then
+            echo "------- Maven Install (signed) $VERSION, maven.lucee-services.com, never Central -------"
+            mvn -B -e clean install -Dgoal=install -DperformRelease=true --settings maven-settings.xml
+          elif [[ "$VERSION" == *-* ]]; then
+            echo "::error::refusing to publish $VERSION to Maven Central: only a final version (no qualifier) may go to Central"
+            exit 1
+          else
+            echo "------- Maven Deploy release $VERSION to Maven Central -------"
+            mvn -B -e clean deploy -Dgoal=deploy -DperformRelease=true --settings maven-settings.xml
+          fi
         env:
           MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
@@ -663,7 +681,25 @@ jobs:
 
       - name: Deploy agent to Maven Central
         working-directory: agent
-        run: mvn -B -e clean deploy -DperformRelease=true --settings maven-settings.xml
+        run: |
+          set -euo pipefail
+          VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+          if [ -z "$VERSION" ]; then
+            echo "::error::no version for the Maven publish step"; exit 1
+          fi
+          if [[ "$VERSION" == *-SNAPSHOT ]]; then
+            echo "------- Maven Deploy snapshot $VERSION to the Central snapshot repository -------"
+            mvn -B -e clean deploy -DperformRelease=true --settings maven-settings.xml
+          elif [[ "$VERSION" =~ -(RC|BETA|ALPHA)$ ]]; then
+            echo "------- Maven Install (signed) $VERSION, maven.lucee-services.com, never Central -------"
+            mvn -B -e clean install -DperformRelease=true --settings maven-settings.xml
+          elif [[ "$VERSION" == *-* ]]; then
+            echo "::error::refusing to publish $VERSION to Maven Central: only a final version (no qualifier) may go to Central"
+            exit 1
+          else
+            echo "------- Maven Deploy release $VERSION to Maven Central -------"
+            mvn -B -e clean deploy -DperformRelease=true --settings maven-settings.xml
+          fi
         env:
           MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
@@ -689,4 +725,3 @@ jobs:
       artifact-name: debugger-s3
       version: ${{ needs.build-extension.outputs.version }}
     secrets: inherit
-
