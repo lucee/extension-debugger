@@ -710,7 +710,7 @@ jobs:
           MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
 
-      # everything the S3 upload needs (LDEV-6568): full and lite .lex plus the flattened POM
+      # everything the S3 upload needs (LDEV-6568): full and lite .lex plus the root pom.xml (the POM published to Sonatype; no .flattened-pom.xml is generated at the root)
       - name: Upload artifact for S3
         if: success()
         uses: actions/upload-artifact@v4
@@ -719,7 +719,7 @@ jobs:
           include-hidden-files: true
           path: |
             target/*.lex
-            .flattened-pom.xml
+            pom.xml
 
   # LDEV-6568: upload the published .lex into the Maven layout on the lucee-downloads bucket (and R2)
   s3:
