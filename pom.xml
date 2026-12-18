@@ -10,8 +10,7 @@
 
 	<properties>
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-		<maven.compiler.source>11</maven.compiler.source>
-		<maven.compiler.target>11</maven.compiler.target>
+		<maven.compiler.release>11</maven.compiler.release>
 		<id>FA79A831-7D30-4D8A-B7F300DECEB00001</id>
 		<bundlename>debugger.extension</bundlename>
 		<mvnGroupId>org.lucee</mvnGroupId>
