@@ -96,14 +96,20 @@ public class Frame extends DebugFrame {
         public final Scope form;
         public final Local local;
         public final Scope request;
-        public final Scope session;
         public final Scope server;
         public final Scope url;
         public final Variables variables;
         // n.b. the `this` scope does not derive from Scope
         public final Struct this_;
         public final Scope static_;
-        
+
+        // `pageContext.sessionScope()` initialises the session (runs onSessionStart, allocates it, and makes Lucee queue
+        // the cfid/cftoken Set-Cookie headers), so it must not be touched until a debugger actually asks for it.
+        // Resolved by the root frame only, and shared with the frames below it.
+        private final FrameContext root;
+        private Scope session = null;
+        private boolean sessionResolved = false;
+
         // lazy init because it (might?) be expensive to walk scope chains eagerly every frame
         private ArrayList<ClosureScope> capturedScopeChain = null;
 
@@ -116,12 +122,12 @@ public class Frame extends DebugFrame {
         //
         private FrameContext(PageContext pageContext, FrameContext root) {
             this.pageContext = pageContext;
+            this.root = root;
             this.application = root != null ? root.application : getScopelikeOrNull(() -> pageContext.applicationScope());
             this.arguments   = getScopelikeOrNull(() -> pageContext.argumentsScope());
             this.form        = root != null ? root.form : getScopelikeOrNull(() -> pageContext.formScope());
             this.local       = getScopelikeOrNull(() -> pageContext.localScope());
             this.request     = root != null ? root.request : getScopelikeOrNull(() -> pageContext.requestScope());
-            this.session     = root != null ? root.session : getScopelikeOrNull(() -> pageContext.getApplicationContext().isSetSessionManagement() ? pageContext.sessionScope() : null);
             this.server      = root != null ? root.server : getScopelikeOrNull(() -> pageContext.serverScope());
             this.url         = root != null ? root.url : getScopelikeOrNull(() -> pageContext.urlScope());
             this.variables   = getScopelikeOrNull(() -> pageContext.variablesScope());
@@ -146,6 +152,20 @@ public class Frame extends DebugFrame {
 
             // If we have a `this` scope, meaning we are in a component, then we should have a static scope.
             this.static_ = this.this_ instanceof Component ? ((Component)this.this_).staticScope() : null;
+        }
+
+        /**
+         * Initialises the session scope on first call, which has side effects in the engine; null if sessions are disabled.
+         */
+        public Scope getSession() {
+            if (root != null) {
+                return root.getSession();
+            }
+            if (!sessionResolved) {
+                session = getScopelikeOrNull(() -> pageContext.getApplicationContext().isSetSessionManagement() ? pageContext.sessionScope() : null);
+                sessionResolved = true;
+            }
+            return session;
         }
 
         public ArrayList<ClosureScope> getCapturedScopeChain() {
@@ -275,7 +295,7 @@ public class Frame extends DebugFrame {
         checkedPutScopeRef("form", frameContext_.form);
         checkedPutScopeRef("local", frameContext_.local);
         checkedPutScopeRef("request", frameContext_.request);
-        checkedPutScopeRef("session", frameContext_.session);
+        checkedPutScopeRef("session", frameContext_.getSession());
         checkedPutScopeRef("static", frameContext_.static_);
         checkedPutScopeRef("server", frameContext_.server);
         checkedPutScopeRef("this", frameContext_.this_);
