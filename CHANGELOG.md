@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.0.0.9]
+
+### Fixed
+
+- Agent mode: inspecting the stack no longer initialises the session. The session scope is now resolved when the scopes of a frame are listed, so debugging a request no longer sets `cfid`/`cftoken` cookies by itself
+
 ## [3.0.0.8] - 2026-10-19
 
 First final release since 3.0.0.4. It includes all changes from the 3.0.0.5 to 3.0.0.8 snapshots.

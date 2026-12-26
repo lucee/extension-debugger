@@ -194,6 +194,7 @@ function triggerArtifact( required string filename, struct params = {}, boolean 
 
 			httpResult.status = local.r.statusCode;
 			httpResult.content = local.r.fileContent;
+			httpResult.headers = local.r.responseHeader;
 			systemOutput( "triggerArtifact: done #attributes.requestUrl# status=#local.r.statusCode# elapsedMs=#getTickCount() - httpStart#", true );
 		} catch ( any e ) {
 			systemOutput( "triggerArtifact HTTP error: #attributes.requestUrl# msg=#e.message# elapsedMs=#getTickCount() - httpStart#", true );
