@@ -157,7 +157,7 @@ public class Frame extends DebugFrame {
         /**
          * Initialises the session scope on first call, which has side effects in the engine; null if sessions are disabled.
          */
-        public Scope getSession() {
+        public synchronized Scope getSession() {
             if (root != null) {
                 return root.getSession();
             }
