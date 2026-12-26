@@ -85,6 +85,27 @@ component extends="org.lucee.cfml.test.LuceeTestCase" labels="dap" {
 				expect( hasSessionCookies( result.headers ) ).toBeTrue( "cfid/cftoken expected. Got: #serializeJSON( result.headers )#" );
 			} );
 
+			it( title="every frame of the stack lists the session scope", body=function() {
+				dap.setBreakpoints( variables.targetFile, [ lines.debugLine ] );
+				triggerArtifact( "sessionScopeLazy/index.cfm" );
+
+				var stopped = dap.waitForEvent( "stopped", 2000 );
+				var threadId = stopped.body.threadId;
+
+				var frames = dap.stackTrace( threadId ).body.stackFrames;
+				expect( arrayLen( frames ) ).toBeGT( 1, "a caller frame is needed" );
+
+				// callers first: they share the session of the root frame, which must not depend on the top frame having been asked
+				for ( var i = arrayLen( frames ); i >= 1; i-- ) {
+					getScopeByName( frames[ i ].id, "session" );
+				}
+
+				dap.continueThread( threadId );
+				var result = waitForHttpComplete();
+
+				expect( hasSessionCookies( result.headers ) ).toBeTrue( "cfid/cftoken expected. Got: #serializeJSON( result.headers )#" );
+			} );
+
 		} );
 	}
 
