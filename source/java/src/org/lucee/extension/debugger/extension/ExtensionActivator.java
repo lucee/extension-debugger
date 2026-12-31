@@ -1,11 +1,12 @@
 package org.lucee.extension.debugger.extension;
 
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import org.lucee.extension.debugger.Config;
@@ -248,8 +249,11 @@ public class ExtensionActivator {
 			previousExecutionLogEnabled = executionLogEnabled;
 			Object classDefinition = createClassDefinition(luceeLoader, config,
 				"org.lucee.extension.debugger.NativeProfilingExecutionLog", true);
-			profilingLogInstalled = true;
-			updateExecutionLog(config, luceeLoader, classDefinition, createEmptyStruct(luceeLoader), true);
+			validateClassDefinitionBeforeUpdate(classDefinition, extensionLoader,
+				"org.lucee.extension.debugger.NativeProfilingExecutionLog", () -> {
+					profilingLogInstalled = true;
+					updateExecutionLog(config, luceeLoader, classDefinition, createEmptyStruct(luceeLoader), true);
+				});
 			FactoryDetails installed = readFactoryDetails(getExecutionLogFactory(config));
 			if (!"org.lucee.extension.debugger.NativeProfilingExecutionLog".equals(installed.className)) {
 				throw new IllegalStateException("Lucee did not activate the profiling execution log");
@@ -258,9 +262,10 @@ public class ExtensionActivator {
 			Log.info("Installed the delegating native profiling execution log");
 			return null;
 		} catch (Throwable e) {
-			Log.error("Unable to install the native profiling execution log", e);
+			Throwable cause = unwrapInvocationTarget(e);
+			Log.error("Unable to install the native profiling execution log", cause);
 			endProfilingSession();
-			return "Unable to install a restorable native profiling execution log: " + e.getMessage();
+			return "Unable to install a restorable native profiling execution log: " + describeFailure(cause);
 		}
 	}
 
@@ -415,25 +420,38 @@ public class ExtensionActivator {
 
 	private static Object createConfigAdmin(Object config, ClassLoader luceeLoader) throws Exception {
 		Class<?> configAdminClass = luceeLoader.loadClass("lucee.runtime.config.ConfigAdmin");
+		return createConfigAdmin(configAdminClass, config);
+	}
+
+	static Object createConfigAdmin(Class<?> configAdminClass, Object config) throws Exception {
+		List<Method> candidates = new ArrayList<>();
 		for (Method method : configAdminClass.getMethods()) {
-			if (!"newInstance".equals(method.getName()) || method.getParameterCount() < 2) {
+			if (!"newInstance".equals(method.getName()) || !Modifier.isStatic(method.getModifiers())) {
 				continue;
 			}
 			Class<?>[] parameters = method.getParameterTypes();
-			if (!parameters[0].isAssignableFrom(config.getClass())) {
-				continue;
-			}
-			try {
-				if (parameters.length == 2) {
-					return method.invoke(null, config, null);
-				}
-				if (parameters.length == 3 && parameters[2] == boolean.class) {
-					return method.invoke(null, config, null, true);
-				}
-			} catch (Exception ignored) {
+			if (parameters.length == 3 && parameters[0].isAssignableFrom(config.getClass())
+				&& !parameters[1].isPrimitive() && parameters[2] == boolean.class) {
+				candidates.add(method);
 			}
 		}
-		throw new IllegalStateException("No compatible ConfigAdmin.newInstance method was found");
+		if (candidates.isEmpty()) {
+			throw new IllegalStateException("No password-optional ConfigAdmin.newInstance(Config, Password, boolean) method was found");
+		}
+		if (candidates.size() > 1) {
+			List<Method> exactConfigMatches = new ArrayList<>();
+			for (Method candidate : candidates) {
+				if (candidate.getParameterTypes()[0] == config.getClass()) {
+					exactConfigMatches.add(candidate);
+				}
+			}
+			if (exactConfigMatches.size() == 1) {
+				candidates = exactConfigMatches;
+			} else {
+				throw new IllegalStateException("Multiple compatible password-optional ConfigAdmin.newInstance methods were found");
+			}
+		}
+		return invokeMethod(candidates.get(0), null, config, null, true);
 	}
 
 	private static Object createClassDefinition(ClassLoader classLoader, Object config, String className, boolean extensionClass) throws Exception {
@@ -441,18 +459,23 @@ public class ExtensionActivator {
 		if (!extensionClass) {
 			return classDefImplClass.getConstructor(String.class).newInstance(className);
 		}
-		Object identification = invokeNoArg(config, "getIdentification");
-		if (identification == null) {
-			throw new IllegalStateException("Lucee configuration identity is unavailable for the extension bundle");
+		return classDefImplClass.getConstructor(String.class, String.class)
+			.newInstance(className, "org.lucee:debugger:" + org.lucee.extension.debugger.Version.VERSION);
+	}
+
+	static void validateClassDefinitionBeforeUpdate(Object classDefinition, ClassLoader extensionLoader, String className,
+		ProfileLogUpdate update) throws Exception {
+		Class<?> expectedClass = extensionLoader.loadClass(className);
+		Object resolvedClass = invokeMethod(classDefinition.getClass().getMethod("getClazz"), classDefinition);
+		if (resolvedClass != expectedClass) {
+			throw new IllegalStateException("Lucee resolved the profiling execution log through a different classloader");
 		}
-		for (Constructor<?> constructor : classDefImplClass.getConstructors()) {
-			Class<?>[] parameters = constructor.getParameterTypes();
-			if (parameters.length == 4 && parameters[0] == String.class && parameters[1] == String.class
-				&& parameters[2] == String.class && parameters[3].isInstance(identification)) {
-				return constructor.newInstance(className, "debugger.extension", org.lucee.extension.debugger.Version.VERSION, identification);
-			}
-		}
-		throw new IllegalStateException("Lucee cannot resolve a class from the debugger extension bundle");
+		update.update();
+	}
+
+	@FunctionalInterface
+	interface ProfileLogUpdate {
+		void update() throws Exception;
 	}
 
 	private static Object createEmptyStruct(ClassLoader luceeLoader) throws Exception {
@@ -460,13 +483,84 @@ public class ExtensionActivator {
 	}
 
 	private static void updateExecutionLog(Object config, ClassLoader luceeLoader, Object classDefinition, Object arguments, boolean enabled) throws Exception {
+		ExecutionLogConfigurationReset configurationReset = prepareExecutionLogConfigurationReset(config, luceeLoader);
 		Object configAdmin = createConfigAdmin(config, luceeLoader);
 		Class<?> configAdminClass = configAdmin.getClass();
 		Class<?> classDefClass = luceeLoader.loadClass("lucee.runtime.db.ClassDefinition");
 		Class<?> structClass = luceeLoader.loadClass("lucee.runtime.type.Struct");
 		Method updateMethod = configAdminClass.getMethod("updateExecutionLog", classDefClass, structClass, boolean.class);
-		updateMethod.invoke(configAdmin, classDefinition, arguments, enabled);
-		configAdminClass.getMethod("storeAndReload").invoke(configAdmin);
+		try {
+			invokeMethod(updateMethod, configAdmin, classDefinition, arguments, enabled);
+			invokeMethod(configAdminClass.getMethod("storeAndReload"), configAdmin);
+			configurationReset.reset();
+		} catch (Exception | Error failure) {
+			try {
+				configurationReset.reset();
+			} catch (Exception | Error resetFailure) {
+				failure.addSuppressed(resetFailure);
+			}
+			throw failure;
+		}
+	}
+
+	private static ExecutionLogConfigurationReset prepareExecutionLogConfigurationReset(Object config, ClassLoader luceeLoader) throws Exception {
+		Class<?> configUtilClass = luceeLoader.loadClass("lucee.runtime.config.ConfigUtil");
+		Class<?> configClass = luceeLoader.loadClass("lucee.runtime.config.Config");
+		Method getConfigServer = configUtilClass.getMethod("getConfigServerImpl", configClass);
+		Object configServer = invokeMethod(getConfigServer, null, config);
+		if (configServer == null) {
+			throw new IllegalStateException("Lucee's server configuration is unavailable for execution-log factory refresh");
+		}
+		Method resetEnabled = configServer.getClass().getMethod("resetExecutionLogEnabled");
+		Method resetFactory = configServer.getClass().getMethod("resetExecutionLogFactory");
+		return new ExecutionLogConfigurationReset(configServer, resetEnabled, resetFactory);
+	}
+
+	private static final class ExecutionLogConfigurationReset {
+		private final Object configServer;
+		private final Method resetEnabled;
+		private final Method resetFactory;
+
+		private ExecutionLogConfigurationReset(Object configServer, Method resetEnabled, Method resetFactory) {
+			this.configServer = configServer;
+			this.resetEnabled = resetEnabled;
+			this.resetFactory = resetFactory;
+		}
+
+		private void reset() throws Exception {
+			invokeMethod(resetEnabled, configServer);
+			invokeMethod(resetFactory, configServer);
+		}
+	}
+
+	private static Object invokeMethod(Method method, Object instance, Object... arguments) throws Exception {
+		try {
+			return method.invoke(instance, arguments);
+		} catch (InvocationTargetException e) {
+			Throwable cause = unwrapInvocationTarget(e);
+			if (cause instanceof Exception) {
+				throw (Exception) cause;
+			}
+			if (cause instanceof Error) {
+				throw (Error) cause;
+			}
+			throw new IllegalStateException("Reflective Lucee invocation failed", cause);
+		}
+	}
+
+	private static Throwable unwrapInvocationTarget(Throwable failure) {
+		Throwable cause = failure;
+		while (cause instanceof InvocationTargetException && ((InvocationTargetException) cause).getCause() != null) {
+			cause = ((InvocationTargetException) cause).getCause();
+		}
+		return cause;
+	}
+
+	private static String describeFailure(Throwable failure) {
+		String message = failure.getMessage();
+		return message == null || message.trim().isEmpty()
+			? failure.getClass().getName()
+			: failure.getClass().getName() + ": " + message;
 	}
 
 	private static Object invokeNoArg(Object instance, String methodName) {
