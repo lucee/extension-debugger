@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+- Added ability for custom DAP clients to pull profiling data, on a per-page basis.  Added lucee/profileStart, lucee/profileSnapshot, lucee/profileStop and lucee/profile DAP events so custom DAP clients can pull profiling data though existing, authenticated connection.
+- Added tests for profile collection.
+
 ## [3.0.0.8] - 2026-10-19
 
 First final release since 3.0.0.4. It includes all changes from the 3.0.0.5 to 3.0.0.8 snapshots.

@@ -1,14 +1,18 @@
 package org.lucee.extension.debugger.extension;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.util.Map;
 
 import org.lucee.extension.debugger.Config;
 import org.lucee.extension.debugger.DapServer;
 import org.lucee.extension.debugger.EnvUtil;
 import org.lucee.extension.debugger.Log;
+import org.lucee.extension.debugger.ProfileCollector;
 import org.lucee.extension.debugger.coreinject.NativeLuceeVm;
 
 /**
@@ -20,10 +24,14 @@ import org.lucee.extension.debugger.coreinject.NativeLuceeVm;
  */
 public class ExtensionActivator {
 	private static NativeLuceeVm luceeVm;
+	private static lucee.runtime.config.Config nativeConfig;
 	private static ClassLoader luceeLoader;
 	private static ClassLoader extensionLoader;
 	private static boolean listenerRegistered = false;
 	private static boolean alreadyActivated = false;
+	private static boolean profilingLogInstalled;
+	private static boolean profilingRestoreFailed;
+	private static boolean previousExecutionLogEnabled;
 	// Keep a static reference to prevent GC from collecting the instance
 	// (Lucee's startup-hook discards its reference immediately)
 	private static ExtensionActivator instance;
@@ -41,6 +49,7 @@ public class ExtensionActivator {
 		alreadyActivated = true;
 		// Keep a reference to prevent GC
 		instance = this;
+		nativeConfig = luceeConfig;
 
 		try {
 			// Get debug port - if not set, debugger is disabled
@@ -139,6 +148,11 @@ public class ExtensionActivator {
 			}
 			listenerRegistered = true;
 		}
+		String profilingReason = installProfilingExecutionLog(nativeConfig, luceeLoader, extensionLoader);
+		if (profilingReason != null) {
+			ProfileCollector.setUnavailable(profilingReason);
+			Log.info("Native profiling unavailable: " + profilingReason);
+		}
 		return null;
 	}
 
@@ -157,85 +171,327 @@ public class ExtensionActivator {
 		return alreadyActivated;
 	}
 
-	/**
-	 * Enable DebuggerExecutionLog via ConfigAdmin.
-	 * This triggers template recompilation with exeLogStart()/exeLogEnd() bytecode
-	 * which calls DebuggerRegistry.shouldSuspend() on each line.
-	 *
-	 * Note: During startup-hook, we receive ConfigServer (not ConfigWeb).
-	 * We need to find a ConfigAdmin.newInstance() method that works with ConfigServer.
-	 */
-	private void enableDebuggerExecutionLog(Config luceeConfig, ClassLoader luceeLoader) {
+	public static synchronized void endProfilingSession() {
+		ProfileCollector.clearSession();
+		if (!profilingLogInstalled) {
+			return;
+		}
+		FactoryDetails current = readFactoryDetails(getExecutionLogFactory(nativeConfig));
+		if (!"org.lucee.extension.debugger.NativeProfilingExecutionLog".equals(current.className)) {
+			profilingLogInstalled = false;
+			profilingRestoreFailed = false;
+			ProfileCollector.setUnavailable("The Lucee execution log changed during profiling; the current configuration was left unchanged");
+			Log.info("Lucee execution log changed during profiling; leaving its current configuration unchanged");
+			return;
+		}
+		if (!current.argumentsKnown || !current.argumentsEmpty) {
+			profilingRestoreFailed = true;
+			ProfileCollector.setUnavailable("Unable to verify the installed profiling logger arguments for safe restoration");
+			Log.error("Unable to verify the profiling logger arguments; leaving the current configuration unchanged");
+			return;
+		}
 		try {
-			// Load ConfigAdmin class from Lucee core
-			Class<?> configAdminClass = luceeLoader.loadClass("lucee.runtime.config.ConfigAdmin");
-			Class<?> classDefClass = luceeLoader.loadClass("lucee.runtime.db.ClassDefinition");
-			Class<?> classDefImplClass = luceeLoader.loadClass("lucee.transformer.library.ClassDefinitionImpl");
-			Class<?> structClass = luceeLoader.loadClass("lucee.runtime.type.Struct");
-			Class<?> structImplClass = luceeLoader.loadClass("lucee.runtime.type.StructImpl");
-
-			// Find the right newInstance method - try different signatures
-			Object configAdmin = null;
-
-			// Try to find a method that accepts our config type
-			for (Method m : configAdminClass.getMethods()) {
-				if (m.getName().equals("newInstance") && m.getParameterCount() >= 2) {
-					Class<?>[] params = m.getParameterTypes();
-					// Look for (Config/ConfigServer, String/Password, boolean) or similar
-					if (params[0].isAssignableFrom(luceeConfig.getClass())) {
-						try {
-							if (params.length == 2) {
-								// (Config, Password)
-								configAdmin = m.invoke(null, luceeConfig, null);
-							} else if (params.length == 3 && params[2] == boolean.class) {
-								// (Config, Password, optionalPW)
-								configAdmin = m.invoke(null, luceeConfig, null, true);
-							}
-							if (configAdmin != null) {
-								Log.info("Created ConfigAdmin using " + m);
-								break;
-							}
-						} catch (Exception e) {
-							// Try next method
-						}
-					}
-				}
+			updateExecutionLog(nativeConfig, luceeLoader,
+				createClassDefinition(luceeLoader, nativeConfig, "lucee.runtime.engine.DebuggerExecutionLog", false),
+				createEmptyStruct(luceeLoader), previousExecutionLogEnabled);
+			FactoryDetails restored = readFactoryDetails(getExecutionLogFactory(nativeConfig));
+			if (!"lucee.runtime.engine.DebuggerExecutionLog".equals(restored.className)
+				|| !restored.argumentsKnown || !restored.argumentsEmpty) {
+				throw new IllegalStateException("Lucee did not restore its previous debugger execution log");
 			}
-
-			if (configAdmin == null) {
-				Log.error("Could not create ConfigAdmin - no compatible newInstance method found");
-				Log.info("Available newInstance methods:");
-				for (Method m : configAdminClass.getMethods()) {
-					if (m.getName().equals("newInstance")) {
-						Log.info("  " + m);
-					}
-				}
-				return;
-			}
-
-			// Create ClassDefinition for DebuggerExecutionLog
-			Constructor<?> cdConstructor = classDefImplClass.getConstructor(String.class);
-			Object classDefinition = cdConstructor.newInstance("lucee.runtime.engine.DebuggerExecutionLog");
-
-			// Create empty Struct for arguments
-			Object emptyStruct = structImplClass.getConstructor().newInstance();
-
-			// admin.updateExecutionLog(classDefinition, arguments, enabled=true)
-			Method updateMethod = configAdminClass.getMethod("updateExecutionLog",
-				classDefClass, structClass, boolean.class);
-			updateMethod.invoke(configAdmin, classDefinition, emptyStruct, true);
-
-			// Persist and reload config - this triggers template recompilation
-			Method storeMethod = configAdminClass.getMethod("storeAndReload");
-			storeMethod.invoke(configAdmin);
-
-			Log.info("Enabled DebuggerExecutionLog - templates will recompile with debugger bytecode");
-		} catch (ClassNotFoundException e) {
-			Log.error("ConfigAdmin not found - cannot enable execution log: " + e.getMessage());
+			profilingLogInstalled = false;
+			profilingRestoreFailed = false;
+			ProfileCollector.setUnavailable("Native profiling collector is not installed for the active DAP session");
+			Log.info("Restored Lucee's native debugger execution log");
 		} catch (Throwable e) {
-			Log.error("Failed to enable execution log", e);
+			profilingRestoreFailed = true;
+			ProfileCollector.setUnavailable("Unable to restore Lucee's previous execution-log configuration");
+			Log.error("Failed to restore Lucee's previous execution-log configuration", e);
 		}
 	}
+
+	private static String installProfilingExecutionLog(lucee.runtime.config.Config config, ClassLoader luceeLoader, ClassLoader extensionLoader) {
+		if (profilingRestoreFailed) {
+			return "A previous profiling logger could not be restored safely; profiling remains disabled";
+		}
+		if (profilingLogInstalled) {
+			FactoryDetails current = readFactoryDetails(getExecutionLogFactory(config));
+			if ("org.lucee.extension.debugger.NativeProfilingExecutionLog".equals(current.className)
+				&& current.argumentsKnown && current.argumentsEmpty) {
+				ProfileCollector.setAvailable();
+				return null;
+			}
+			return "The profiling execution log is no longer the active Lucee logger";
+		}
+		if (config == null || luceeLoader == null || extensionLoader == null) {
+			return "Native Lucee configuration is unavailable";
+		}
+
+		boolean executionLogEnabled = Boolean.TRUE.equals(invokeNoArg(config, "getExecutionLogEnabled"));
+		if (!executionLogEnabled) {
+			return "Lucee execution logging is disabled; profiling cannot safely enable it";
+		}
+		FactoryDetails previous = readFactoryDetails(getExecutionLogFactory(config));
+		if (!"lucee.runtime.engine.DebuggerExecutionLog".equals(previous.className)) {
+			return "Profiling requires Lucee's default DebuggerExecutionLog; the configured logger was left unchanged";
+		}
+		if (!previous.argumentsKnown || !previous.argumentsEmpty) {
+			return "The existing DebuggerExecutionLog arguments could not be captured and restored safely";
+		}
+
+		String compatibilityError = verifyProfilingExecutionLog(luceeLoader, extensionLoader);
+		if (compatibilityError != null) {
+			return compatibilityError;
+		}
+
+		try {
+			previousExecutionLogEnabled = executionLogEnabled;
+			Object classDefinition = createClassDefinition(luceeLoader, config,
+				"org.lucee.extension.debugger.NativeProfilingExecutionLog", true);
+			profilingLogInstalled = true;
+			updateExecutionLog(config, luceeLoader, classDefinition, createEmptyStruct(luceeLoader), true);
+			FactoryDetails installed = readFactoryDetails(getExecutionLogFactory(config));
+			if (!"org.lucee.extension.debugger.NativeProfilingExecutionLog".equals(installed.className)) {
+				throw new IllegalStateException("Lucee did not activate the profiling execution log");
+			}
+			ProfileCollector.setAvailable();
+			Log.info("Installed the delegating native profiling execution log");
+			return null;
+		} catch (Throwable e) {
+			Log.error("Unable to install the native profiling execution log", e);
+			endProfilingSession();
+			return "Unable to install a restorable native profiling execution log: " + e.getMessage();
+		}
+	}
+
+	private static String verifyProfilingExecutionLog(ClassLoader luceeLoader, ClassLoader extensionLoader) {
+		try {
+			String queryCollectionError = verifyQueryCollection(luceeLoader);
+			if (queryCollectionError != null) {
+				return queryCollectionError;
+			}
+			Class<?> executionLogPro = luceeLoader.loadClass("lucee.runtime.engine.ExecutionLogPro");
+			Class<?> debuggerLog = luceeLoader.loadClass("lucee.runtime.engine.DebuggerExecutionLog");
+			Class<?> profilingLog = extensionLoader.loadClass("org.lucee.extension.debugger.NativeProfilingExecutionLog");
+			if (!executionLogPro.isAssignableFrom(debuggerLog)) {
+				return "This Lucee runtime does not expose line-aware native execution logging";
+			}
+			if (!executionLogPro.isAssignableFrom(profilingLog)) {
+				return "The extension profiling collector is not compatible with Lucee's line-aware execution-log interface";
+			}
+			Object collector = profilingLog.getConstructor().newInstance();
+			for (Method method : executionLogPro.getMethods()) {
+				if (Modifier.isAbstract(method.getModifiers())) {
+					Method delegateMethod = debuggerLog.getMethod(method.getName(), method.getParameterTypes());
+					if (Modifier.isAbstract(delegateMethod.getModifiers())) {
+						return "Lucee's native debugger execution log does not implement " + method.getName();
+					}
+					Method collectorMethod = profilingLog.getMethod(method.getName(), method.getParameterTypes());
+					if (Modifier.isAbstract(collectorMethod.getModifiers())) {
+						return "The profiling execution log does not implement " + method.getName();
+					}
+				}
+			}
+			profilingLog.getMethod("isLineBased").invoke(collector);
+			return null;
+		} catch (Throwable e) {
+			return "Safe delegation to Lucee's native execution log could not be verified: " + e.getMessage();
+		}
+	}
+
+	private static String verifyQueryCollection(ClassLoader luceeLoader) {
+		try {
+			Class<?> debugger = luceeLoader.loadClass("lucee.runtime.debug.Debugger");
+			Class<?> pageContextImpl = luceeLoader.loadClass("lucee.runtime.PageContextImpl");
+			Class<?> debuggerFromPageContext = pageContextImpl.getMethod("getDebugger").getReturnType();
+			if (!debugger.isAssignableFrom(debuggerFromPageContext)) {
+				return "Lucee's request context does not expose the expected debugger query API";
+			}
+			Method getQueries = debugger.getMethod("getQueries");
+			if (!Iterable.class.isAssignableFrom(getQueries.getReturnType())) {
+				return "Lucee's per-request debugger does not expose a query-entry collection";
+			}
+			Class<?> queryEntry = luceeLoader.loadClass("lucee.runtime.debug.QueryEntry");
+			Method getSql = queryEntry.getMethod("getSQL");
+			Class<?> sqlType = getSql.getReturnType();
+			if (sqlType != String.class) {
+				sqlType.getMethod("getSQLString");
+			}
+			try {
+				queryEntry.getMethod("getExecutionTime");
+			} catch (NoSuchMethodException e) {
+				queryEntry.getMethod("getExe");
+			}
+			return null;
+		} catch (Throwable e) {
+			return "Lucee's per-request query timing and SQL APIs could not be verified: " + e.getMessage();
+		}
+	}
+
+	private static Object getExecutionLogFactory(Object config) {
+		return invokeNoArg(config, "getExecutionLogFactory");
+	}
+
+	private static FactoryDetails readFactoryDetails(Object factory) {
+		String className = null;
+		boolean argumentsKnown = false;
+		boolean argumentsEmpty = true;
+		if (factory == null) {
+			return new FactoryDetails(null, false, false);
+		}
+		Class<?> current = factory.getClass();
+		while (current != null) {
+			for (Field field : current.getDeclaredFields()) {
+				try {
+					field.setAccessible(true);
+					Object value = field.get(factory);
+					String fieldName = field.getName().toLowerCase();
+					String foundClassName = executionLogClassName(fieldName, value);
+					if (foundClassName != null) {
+						className = foundClassName;
+					}
+					if (fieldName.contains("arg") || value instanceof Map || isStruct(value)) {
+						argumentsKnown = true;
+						argumentsEmpty &= isEmptyArguments(value);
+					}
+				} catch (Exception ignored) {
+					return new FactoryDetails(null, false, false);
+				}
+			}
+			current = current.getSuperclass();
+		}
+		return new FactoryDetails(className, argumentsKnown, argumentsEmpty);
+	}
+
+	private static String executionLogClassName(String fieldName, Object value) {
+		if (value instanceof Class) {
+			return ((Class<?>) value).getName();
+		}
+		if (value instanceof String && fieldName.contains("class")) {
+			return (String) value;
+		}
+		Object name = invokeNoArg(value, "getClassName");
+		return name instanceof String ? (String) name : null;
+	}
+
+	private static boolean isStruct(Object value) {
+		if (value == null) {
+			return false;
+		}
+		Class<?> current = value.getClass();
+		while (current != null) {
+			for (Class<?> interfaceClass : current.getInterfaces()) {
+				if (isStructInterface(interfaceClass)) {
+					return true;
+				}
+			}
+			current = current.getSuperclass();
+		}
+		return false;
+	}
+
+	private static boolean isStructInterface(Class<?> interfaceClass) {
+		if ("lucee.runtime.type.Struct".equals(interfaceClass.getName())) {
+			return true;
+		}
+		for (Class<?> parent : interfaceClass.getInterfaces()) {
+			if (isStructInterface(parent)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean isEmptyArguments(Object value) {
+		if (value == null) {
+			return true;
+		}
+		if (value instanceof Map) {
+			return ((Map<?, ?>) value).isEmpty();
+		}
+		Object size = invokeNoArg(value, "size");
+		return size instanceof Number && ((Number) size).intValue() == 0;
+	}
+
+	private static Object createConfigAdmin(Object config, ClassLoader luceeLoader) throws Exception {
+		Class<?> configAdminClass = luceeLoader.loadClass("lucee.runtime.config.ConfigAdmin");
+		for (Method method : configAdminClass.getMethods()) {
+			if (!"newInstance".equals(method.getName()) || method.getParameterCount() < 2) {
+				continue;
+			}
+			Class<?>[] parameters = method.getParameterTypes();
+			if (!parameters[0].isAssignableFrom(config.getClass())) {
+				continue;
+			}
+			try {
+				if (parameters.length == 2) {
+					return method.invoke(null, config, null);
+				}
+				if (parameters.length == 3 && parameters[2] == boolean.class) {
+					return method.invoke(null, config, null, true);
+				}
+			} catch (Exception ignored) {
+			}
+		}
+		throw new IllegalStateException("No compatible ConfigAdmin.newInstance method was found");
+	}
+
+	private static Object createClassDefinition(ClassLoader classLoader, Object config, String className, boolean extensionClass) throws Exception {
+		Class<?> classDefImplClass = classLoader.loadClass("lucee.transformer.library.ClassDefinitionImpl");
+		if (!extensionClass) {
+			return classDefImplClass.getConstructor(String.class).newInstance(className);
+		}
+		Object identification = invokeNoArg(config, "getIdentification");
+		if (identification == null) {
+			throw new IllegalStateException("Lucee configuration identity is unavailable for the extension bundle");
+		}
+		for (Constructor<?> constructor : classDefImplClass.getConstructors()) {
+			Class<?>[] parameters = constructor.getParameterTypes();
+			if (parameters.length == 4 && parameters[0] == String.class && parameters[1] == String.class
+				&& parameters[2] == String.class && parameters[3].isInstance(identification)) {
+				return constructor.newInstance(className, "debugger.extension", org.lucee.extension.debugger.Version.VERSION, identification);
+			}
+		}
+		throw new IllegalStateException("Lucee cannot resolve a class from the debugger extension bundle");
+	}
+
+	private static Object createEmptyStruct(ClassLoader luceeLoader) throws Exception {
+		return luceeLoader.loadClass("lucee.runtime.type.StructImpl").getConstructor().newInstance();
+	}
+
+	private static void updateExecutionLog(Object config, ClassLoader luceeLoader, Object classDefinition, Object arguments, boolean enabled) throws Exception {
+		Object configAdmin = createConfigAdmin(config, luceeLoader);
+		Class<?> configAdminClass = configAdmin.getClass();
+		Class<?> classDefClass = luceeLoader.loadClass("lucee.runtime.db.ClassDefinition");
+		Class<?> structClass = luceeLoader.loadClass("lucee.runtime.type.Struct");
+		Method updateMethod = configAdminClass.getMethod("updateExecutionLog", classDefClass, structClass, boolean.class);
+		updateMethod.invoke(configAdmin, classDefinition, arguments, enabled);
+		configAdminClass.getMethod("storeAndReload").invoke(configAdmin);
+	}
+
+	private static Object invokeNoArg(Object instance, String methodName) {
+		if (instance == null) {
+			return null;
+		}
+		try {
+			return instance.getClass().getMethod(methodName).invoke(instance);
+		} catch (Exception ignored) {
+			return null;
+		}
+	}
+
+	private static final class FactoryDetails {
+		private final String className;
+		private final boolean argumentsKnown;
+		private final boolean argumentsEmpty;
+
+		private FactoryDetails(String className, boolean argumentsKnown, boolean argumentsEmpty) {
+			this.className = className;
+			this.argumentsKnown = argumentsKnown;
+			this.argumentsEmpty = argumentsEmpty;
+		}
+	}
+
 
 	/**
 	 * Register native debugger listener using cross-classloader proxy.

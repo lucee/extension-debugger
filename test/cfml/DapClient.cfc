@@ -160,6 +160,27 @@ component {
 		return sendRequest( "configurationDone", {} );
 	}
 
+	public struct function profileStart() {
+		return sendRequest( "lucee/profileStart", {} );
+	}
+
+	public struct function profileSnapshot( required string captureId, required string correlationId ) {
+		return sendRequest( "lucee/profileSnapshot", {
+			"captureId": arguments.captureId,
+			"correlationId": arguments.correlationId
+		} );
+	}
+
+	public struct function profileStop( required string captureId ) {
+		return sendRequest( "lucee/profileStop", {
+			"captureId": arguments.captureId
+		} );
+	}
+
+	public struct function disconnectRequest() {
+		return sendRequest( "disconnect", {} );
+	}
+
 	public struct function threads() {
 		return sendRequest( "threads", {} );
 	}

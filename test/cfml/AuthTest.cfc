@@ -49,6 +49,48 @@ component extends="org.lucee.cfml.test.LuceeTestCase" labels="dap" {
 		expect( errorMessage ).toInclude( "Not authorized" );
 	}
 
+	function testProfileStartWithoutAttachReturnsError() {
+		setupDap( attach = false );
+
+		var threw = false;
+		var errorMessage = "";
+		try {
+			dap.profileStart();
+		} catch ( any e ) {
+			threw = true;
+			errorMessage = e.message;
+		}
+
+		expect( threw ).toBeTrue( "profileStart should throw when not attached" );
+		expect( errorMessage ).toInclude( "Not authorized" );
+	}
+
+	function testProfileSnapshotWithoutAttachReturnsError() {
+		setupDap( attach = false );
+
+		var errorMessage = "";
+		try {
+			dap.profileSnapshot( "capture-id", createUUID() );
+		} catch ( any e ) {
+			errorMessage = e.message;
+		}
+
+		expect( errorMessage ).toInclude( "Not authorized" );
+	}
+
+	function testProfileStopWithoutAttachReturnsError() {
+		setupDap( attach = false );
+
+		var errorMessage = "";
+		try {
+			dap.profileStop( "capture-id" );
+		} catch ( any e ) {
+			errorMessage = e.message;
+		}
+
+		expect( errorMessage ).toInclude( "Not authorized" );
+	}
+
 	/**
 	 * Verify that attach with wrong secret returns error.
 	 */

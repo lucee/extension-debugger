@@ -9,6 +9,8 @@ import java.net.ServerSocket;
 import java.net.SocketException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -20,12 +22,13 @@ import lucee.Info;
 import lucee.loader.engine.CFMLEngineFactory;
 import lucee.runtime.exp.PageException;
 
+import com.google.gson.JsonNull;
+
 import org.eclipse.lsp4j.debug.*;
-import org.eclipse.lsp4j.debug.launch.DSPLauncher;
-import org.eclipse.lsp4j.debug.services.IDebugProtocolClient;
 import org.eclipse.lsp4j.debug.services.IDebugProtocolServer;
 import org.eclipse.lsp4j.jsonrpc.Launcher;
 import org.eclipse.lsp4j.jsonrpc.ResponseErrorException;
+import org.eclipse.lsp4j.jsonrpc.debug.DebugLauncher;
 import org.eclipse.lsp4j.jsonrpc.messages.ResponseError;
 import org.eclipse.lsp4j.jsonrpc.messages.ResponseErrorCode;
 import org.eclipse.lsp4j.jsonrpc.services.JsonRequest;
@@ -33,6 +36,7 @@ import org.eclipse.lsp4j.jsonrpc.util.ToStringBuilder;
 
 import org.lucee.extension.debugger.coreinject.NativeDebuggerListener;
 import org.lucee.extension.debugger.coreinject.NativeLuceeVm;
+import org.lucee.extension.debugger.extension.ExtensionActivator;
 import org.lucee.extension.debugger.Version;
 import org.lucee.extension.debugger.strong.CanonicalServerAbsPath;
 import org.lucee.extension.debugger.strong.RawIdePath;
@@ -50,9 +54,11 @@ public class DapServer implements IDebugProtocolServer {
 
     // Static reference for shutdown within same classloader
     private static volatile ServerSocket activeServerSocket;
+    private static volatile java.net.Socket activeClientSocket;
 
     // System property key for tracking the server socket across classloaders (OSGi bundle reload)
     private static final String SOCKET_PROPERTY = "luceedebug.dap.serverSocket";
+    private static final String CLIENT_SOCKET_PROPERTY = "luceedebug.dap.clientSocket";
     
     private String applyPathTransformsIdeToCf(String s) {
         for (var transform : pathTransforms) {
@@ -81,7 +87,7 @@ public class DapServer implements IDebugProtocolServer {
         return s;
     }
 
-    private IDebugProtocolClient clientProxy_;
+    private LuceeDebugProtocolClient clientProxy_;
 
     private DapServer(ILuceeVm luceeVm, Config config) {
         this.luceeVm_ = luceeVm;
@@ -181,8 +187,8 @@ public class DapServer implements IDebugProtocolServer {
 
     static class DapEntry {
         public final DapServer server;
-        public final Launcher<IDebugProtocolClient> launcher;
-        private DapEntry(DapServer server, Launcher<IDebugProtocolClient> launcher) {
+        public final Launcher<LuceeDebugProtocolClient> launcher;
+        private DapEntry(DapServer server, Launcher<LuceeDebugProtocolClient> launcher) {
             this.server = server;
             this.launcher = launcher;
         }
@@ -236,6 +242,8 @@ public class DapServer implements IDebugProtocolServer {
                 logger.finest("listening for inbound debugger connection on " + host + ":" + port + "...");
 
                 var socket = server.accept();
+                activeClientSocket = socket;
+                System.getProperties().put(CLIENT_SOCKET_PROPERTY, socket);
                 var clientAddr = socket.getInetAddress().getHostAddress();
                 var clientPort = socket.getPort();
 
@@ -268,8 +276,15 @@ public class DapServer implements IDebugProtocolServer {
                     // Mark DAP client as disconnected - disables breakpoint() BIF suspension (native mode only)
                     if (luceeVm instanceof NativeLuceeVm) {
                         NativeDebuggerListener.setDapClientConnected(false);
+                        ExtensionActivator.endProfilingSession();
                     }
                     try { socket.close(); } catch (Exception ignored) {}
+                    if (activeClientSocket == socket) {
+                        activeClientSocket = null;
+                    }
+                    if (System.getProperties().get(CLIENT_SOCKET_PROPERTY) == socket) {
+                        System.getProperties().remove(CLIENT_SOCKET_PROPERTY);
+                    }
                     System.out.println("[luceedebug] Client socket closed, returning to accept loop");
                 }
 
@@ -290,6 +305,9 @@ public class DapServer implements IDebugProtocolServer {
         }
         finally {
             System.out.println("[luceedebug] DAP server finally block executing");
+            if (luceeVm instanceof NativeLuceeVm) {
+                ExtensionActivator.endProfilingSession();
+            }
             // Only clear if we're still the active server (avoid race with new server starting)
             if (activeServerSocket == server) {
                 activeServerSocket = null;
@@ -304,6 +322,26 @@ public class DapServer implements IDebugProtocolServer {
      * Uses reflection to avoid OSGi classloader identity issues.
      */
     public static void shutdown() {
+        Object storedClientSocket = System.getProperties().get(CLIENT_SOCKET_PROPERTY);
+        if (storedClientSocket != null) {
+            try {
+                Method closeMethod = storedClientSocket.getClass().getMethod("close");
+                closeMethod.invoke(storedClientSocket);
+            } catch (Exception e) {
+                Log.error("shutdown() - client socket close error", e);
+            }
+            System.getProperties().remove(CLIENT_SOCKET_PROPERTY);
+        }
+        if (activeClientSocket != null) {
+            try {
+                activeClientSocket.close();
+            } catch (Exception ignored) {}
+            activeClientSocket = null;
+        }
+        if (ExtensionActivator.isNativeModeActive()) {
+            ExtensionActivator.endProfilingSession();
+        }
+
         // Try to get socket from JVM-wide properties (survives classloader changes)
         Object storedSocket = System.getProperties().get(SOCKET_PROPERTY);
         if (storedSocket != null) {
@@ -333,7 +371,7 @@ public class DapServer implements IDebugProtocolServer {
 
     static public DapEntry create(ILuceeVm luceeVm, Config config, InputStream in, OutputStream out) {
         var server = new DapServer(luceeVm, config);
-        var serverLauncher = DSPLauncher.createServerLauncher(server, in, out);
+        var serverLauncher = DebugLauncher.createLauncher(server, LuceeDebugProtocolClient.class, in, out);
         server.clientProxy_ = serverLauncher.getRemoteProxy();
         return new DapEntry(server, serverLauncher);
     }
@@ -1024,8 +1062,11 @@ public class DapServer implements IDebugProtocolServer {
 	}
 
     @Override
-	public CompletableFuture<Void> disconnect(DisconnectArguments args) {
+	public synchronized CompletableFuture<Void> disconnect(DisconnectArguments args) {
         Log.info("DAP client disconnected");
+        if (luceeVm_ instanceof NativeLuceeVm) {
+            ExtensionActivator.endProfilingSession();
+        }
         luceeVm_.clearAllBreakpoints();
         luceeVm_.continueAll();
 		return CompletableFuture.completedFuture(null);
@@ -1131,7 +1172,140 @@ public class DapServer implements IDebugProtocolServer {
         }
     }
 
-    @JsonRequest
+	@JsonRequest("lucee/profileStart")
+	public synchronized CompletableFuture<Map<String, Object>> profileStart(Map<String, Object> args) {
+		if (!secretValidated) return notAuthorized();
+		if (!(luceeVm_ instanceof NativeLuceeVm)) {
+			return requestError("Profiling is supported only in native Lucee 7.1+ sessions");
+		}
+		try {
+			Map<String, Object> response = new LinkedHashMap<>();
+			response.put("captureId", ProfileCollector.startCapture());
+			return CompletableFuture.completedFuture(response);
+		} catch (IllegalStateException e) {
+			return requestError(e.getMessage());
+		}
+	}
+
+	@JsonRequest("lucee/profileSnapshot")
+	public synchronized CompletableFuture<Map<String, Object>> profileSnapshot(Map<String, Object> args) {
+		if (!secretValidated) return notAuthorized();
+		if (!(luceeVm_ instanceof NativeLuceeVm)) {
+			return requestError("Profiling is supported only in native Lucee 7.1+ sessions");
+		}
+		String captureId = getRequestString(args, "captureId");
+		if (captureId == null || captureId.trim().isEmpty()) {
+			return requestError("captureId is required");
+		}
+		String correlationId = getRequestString(args, "correlationId");
+		if (correlationId == null || correlationId.trim().isEmpty()) {
+			return requestError("correlationId is required");
+		}
+
+		try {
+			ProfileCollector.ProfileSnapshot snapshot = ProfileCollector.snapshot(captureId);
+			Map<String, Object> eventBody = new LinkedHashMap<>();
+			eventBody.put("captureId", snapshot.captureId);
+			eventBody.put("correlationId", correlationId);
+			eventBody.put("requests", transformProfileRequests(snapshot.requests));
+			eventBody.put("evictedRequests", snapshot.evictedRequests);
+			clientProxy_.profile(eventBody);
+			return CompletableFuture.completedFuture(Collections.emptyMap());
+		} catch (IllegalStateException e) {
+			return requestError(e.getMessage());
+		}
+	}
+
+	@JsonRequest("lucee/profileStop")
+	public synchronized CompletableFuture<Map<String, Object>> profileStop(Map<String, Object> args) {
+		if (!secretValidated) return notAuthorized();
+		if (!(luceeVm_ instanceof NativeLuceeVm)) {
+			return requestError("Profiling is supported only in native Lucee 7.1+ sessions");
+		}
+		String captureId = getRequestString(args, "captureId");
+		if (captureId == null || captureId.trim().isEmpty()) {
+			return requestError("captureId is required");
+		}
+		try {
+			ProfileCollector.stopCapture(captureId);
+			return CompletableFuture.completedFuture(Collections.emptyMap());
+		} catch (IllegalStateException e) {
+			return requestError(e.getMessage());
+		}
+	}
+
+	private String getRequestString(Map<String, Object> args, String key) {
+		if (args == null) {
+			return null;
+		}
+		Object value = args.get(key);
+		return value instanceof String ? (String) value : null;
+	}
+
+	private List<Map<String, Object>> transformProfileRequests(List<Map<String, Object>> requests) {
+		List<Map<String, Object>> transformed = new ArrayList<>(requests.size());
+		for (Map<String, Object> request : requests) {
+			Map<String, Object> copy = new LinkedHashMap<>(request);
+			copy.put("lines", transformProfileItems(request.get("lines")));
+			copy.put("queries", transformProfileItems(request.get("queries")));
+			transformed.add(copy);
+		}
+		return transformed;
+	}
+
+	private List<Map<String, Object>> transformProfileItems(Object items) {
+		if (!(items instanceof List)) {
+			return Collections.emptyList();
+		}
+		List<Map<String, Object>> transformed = new ArrayList<>(((List<?>) items).size());
+		for (Object item : (List<?>) items) {
+			if (!(item instanceof Map)) {
+				continue;
+			}
+			Map<String, Object> copy = copyProfileMap((Map<?, ?>) item);
+			setJsonNullWhenNull(copy, "line");
+			setJsonNullWhenNull(copy, "startLine");
+			setJsonNullWhenNull(copy, "endLine");
+			Object sourceObject = copy.get("source");
+			if (sourceObject instanceof Map) {
+				Map<String, Object> source = copyProfileMap((Map<?, ?>) sourceObject);
+				Object path = source.get("path");
+				if (path instanceof String) {
+					source.put("path", applyPathTransformsServerToIde((String) path));
+				} else if (source.containsKey("path")) {
+					source.put("path", JsonNull.INSTANCE);
+				}
+				copy.put("source", source);
+			}
+			transformed.add(copy);
+		}
+		return transformed;
+	}
+
+	private void setJsonNullWhenNull(Map<String, Object> item, String key) {
+		if (item.containsKey(key) && item.get(key) == null) {
+			item.put(key, JsonNull.INSTANCE);
+		}
+	}
+
+	private Map<String, Object> copyProfileMap(Map<?, ?> values) {
+		Map<String, Object> copy = new LinkedHashMap<>();
+		for (Map.Entry<?, ?> entry : values.entrySet()) {
+			if (entry.getKey() instanceof String) {
+				copy.put((String) entry.getKey(), entry.getValue());
+			}
+		}
+		return copy;
+	}
+
+	private <T> CompletableFuture<T> requestError(String message) {
+		CompletableFuture<T> result = new CompletableFuture<>();
+		ResponseError error = new ResponseError(ResponseErrorCode.InvalidRequest, message, null);
+		result.completeExceptionally(new ResponseErrorException(error));
+		return result;
+	}
+
+	@JsonRequest
 	CompletableFuture<DumpResponse> dump(DumpArguments args) {
         if (!secretValidated) return notAuthorized();
         final var response = new DumpResponse();

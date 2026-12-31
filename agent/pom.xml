@@ -131,6 +131,10 @@
 				<version>3.11.0</version>
 				<configuration>
 					<release>11</release>
+					<excludes>
+						<exclude>lucee/runtime/engine/ExecutionLogPro.java</exclude>
+						<exclude>org/lucee/extension/debugger/NativeProfilingExecutionLog.java</exclude>
+					</excludes>
 				</configuration>
 			</plugin>
 
