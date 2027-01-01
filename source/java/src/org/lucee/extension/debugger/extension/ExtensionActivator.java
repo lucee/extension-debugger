@@ -1,13 +1,22 @@
 package org.lucee.extension.debugger.extension;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 
 import org.lucee.extension.debugger.Config;
 import org.lucee.extension.debugger.DapServer;
@@ -33,6 +42,7 @@ public class ExtensionActivator {
 	private static boolean profilingLogInstalled;
 	private static boolean profilingRestoreFailed;
 	private static boolean previousExecutionLogEnabled;
+	private static final String PROFILING_RECOVERY_FILE = ".luceedebug-recovery.properties";
 	// Keep a static reference to prevent GC from collecting the instance
 	// (Lucee's startup-hook discards its reference immediately)
 	private static ExtensionActivator instance;
@@ -51,8 +61,23 @@ public class ExtensionActivator {
 		// Keep a reference to prevent GC
 		instance = this;
 		nativeConfig = luceeConfig;
+		extensionLoader = this.getClass().getClassLoader();
+		luceeLoader = luceeConfig.getClass().getClassLoader();
 
 		try {
+			String recoveryError;
+			try {
+				recoveryError = recoverInterruptedProfilingExecutionLog(nativeConfig, luceeLoader,
+					getProfilingRecoveryFile(nativeConfig));
+			} catch (Throwable e) {
+				profilingRestoreFailed = true;
+				recoveryError = "[luceedebug] Unable to locate the profiling recovery record: " + describeFailure(unwrapInvocationTarget(e));
+			}
+			if (recoveryError != null) {
+				ProfileCollector.setUnavailable(recoveryError);
+				Log.error(recoveryError);
+			}
+
 			// Get debug port - if not set, debugger is disabled
 			int debugPort = EnvUtil.getDebuggerPort();
 			if (debugPort < 0) {
@@ -60,10 +85,6 @@ public class ExtensionActivator {
 				return;
 			}
 			Log.info("Extension activating");
-
-			// Store classloaders for later listener registration
-			extensionLoader = this.getClass().getClassLoader();
-			luceeLoader = luceeConfig.getClass().getClassLoader();
 
 			// Determine filesystem case sensitivity from Lucee's config location
 			String configPath = luceeConfig.getConfigDir().getAbsolutePath();
@@ -152,7 +173,7 @@ public class ExtensionActivator {
 		String profilingReason = installProfilingExecutionLog(nativeConfig, luceeLoader, extensionLoader);
 		if (profilingReason != null) {
 			ProfileCollector.setUnavailable(profilingReason);
-			Log.info("Native profiling unavailable: " + profilingReason);
+			Log.info("[luceedebug] Native profiling unavailable: " + profilingReason);
 		}
 		return null;
 	}
@@ -182,13 +203,13 @@ public class ExtensionActivator {
 			profilingLogInstalled = false;
 			profilingRestoreFailed = false;
 			ProfileCollector.setUnavailable("The Lucee execution log changed during profiling; the current configuration was left unchanged");
-			Log.info("Lucee execution log changed during profiling; leaving its current configuration unchanged");
+			Log.info("[luceedebug] Lucee execution log changed during profiling; leaving its current configuration unchanged");
 			return;
 		}
 		if (!current.argumentsKnown || !current.argumentsEmpty) {
 			profilingRestoreFailed = true;
 			ProfileCollector.setUnavailable("Unable to verify the installed profiling logger arguments for safe restoration");
-			Log.error("Unable to verify the profiling logger arguments; leaving the current configuration unchanged");
+			Log.error("[luceedebug] Unable to verify the profiling logger arguments; leaving the current configuration unchanged");
 			return;
 		}
 		try {
@@ -198,16 +219,17 @@ public class ExtensionActivator {
 			FactoryDetails restored = readFactoryDetails(getExecutionLogFactory(nativeConfig));
 			if (!"lucee.runtime.engine.DebuggerExecutionLog".equals(restored.className)
 				|| !restored.argumentsKnown || !restored.argumentsEmpty) {
-				throw new IllegalStateException("Lucee did not restore its previous debugger execution log");
+				throw new IllegalStateException("[luceedebug] Lucee did not restore its previous debugger execution log");
 			}
+			Files.deleteIfExists(getProfilingRecoveryFile(nativeConfig).toPath());
 			profilingLogInstalled = false;
 			profilingRestoreFailed = false;
 			ProfileCollector.setUnavailable("Native profiling collector is not installed for the active DAP session");
-			Log.info("Restored Lucee's native debugger execution log");
+			Log.info("[luceedebug] Restored Lucee's native debugger execution log");
 		} catch (Throwable e) {
 			profilingRestoreFailed = true;
 			ProfileCollector.setUnavailable("Unable to restore Lucee's previous execution-log configuration");
-			Log.error("Failed to restore Lucee's previous execution-log configuration", e);
+			Log.error("[luceedebug] Failed to restore Lucee's previous execution-log configuration", e);
 		}
 	}
 
@@ -246,7 +268,8 @@ public class ExtensionActivator {
 		}
 
 		try {
-			previousExecutionLogEnabled = executionLogEnabled;
+			previousExecutionLogEnabled = readPersistedExecutionLogEnabled(config, luceeLoader);
+			writeProfilingRecoveryRecord(getProfilingRecoveryFile(config), previous.className, previousExecutionLogEnabled);
 			Object classDefinition = createClassDefinition(luceeLoader, config,
 				"org.lucee.extension.debugger.NativeProfilingExecutionLog", true);
 			validateClassDefinitionBeforeUpdate(classDefinition, extensionLoader,
@@ -259,13 +282,178 @@ public class ExtensionActivator {
 				throw new IllegalStateException("Lucee did not activate the profiling execution log");
 			}
 			ProfileCollector.setAvailable();
-			Log.info("Installed the delegating native profiling execution log");
+			Log.info("[luceedebug] Installed the delegating native profiling execution log");
 			return null;
 		} catch (Throwable e) {
 			Throwable cause = unwrapInvocationTarget(e);
-			Log.error("Unable to install the native profiling execution log", cause);
+			Log.error("[luceedebug] Unable to install the native profiling execution log", cause);
 			endProfilingSession();
 			return "Unable to install a restorable native profiling execution log: " + describeFailure(cause);
+		}
+	}
+
+	static String recoverInterruptedProfilingExecutionLog(Object config, ClassLoader luceeLoader, File recoveryFile) {
+		if (recoveryFile == null || !recoveryFile.exists()) {
+			return null;
+		}
+		try {
+			RecoveryRecord record = readProfilingRecoveryRecord(recoveryFile);
+			FactoryDetails current = readFactoryDetails(getExecutionLogFactory(config));
+			if ("org.lucee.extension.debugger.NativeProfilingExecutionLog".equals(current.className)
+				&& current.argumentsKnown && current.argumentsEmpty) {
+				updateExecutionLog(config, luceeLoader,
+					createClassDefinition(luceeLoader, config, record.loggerClass, false),
+					createEmptyStruct(luceeLoader), record.enabled);
+				FactoryDetails restored = readFactoryDetails(getExecutionLogFactory(config));
+				if (!record.loggerClass.equals(restored.className) || !restored.argumentsKnown || !restored.argumentsEmpty) {
+					throw new IllegalStateException("Lucee did not activate the saved execution-log configuration");
+				}
+			}
+			else if (!record.loggerClass.equals(current.className) || !current.argumentsKnown || !current.argumentsEmpty) {
+				profilingRestoreFailed = true;
+				return "An interrupted profiling recovery record was found, but Lucee's execution log has changed; leaving the current configuration untouched";
+			}
+			Files.deleteIfExists(recoveryFile.toPath());
+			profilingLogInstalled = false;
+			profilingRestoreFailed = false;
+			ProfileCollector.setUnavailable("Native profiling collector is not installed for the active DAP session");
+			Log.info("[luceedebug] Recovered Lucee's execution-log configuration after an interrupted profiling session");
+			return null;
+		} catch (Throwable e) {
+			profilingRestoreFailed = true;
+			String reason = "[luceedebug] Unable to recover the previous execution-log configuration safely: " + describeFailure(unwrapInvocationTarget(e));
+			Log.error(reason, unwrapInvocationTarget(e));
+			return reason;
+		}
+	}
+
+	private static File getProfilingRecoveryFile(Object config) {
+		Object configDirectory = invokeNoArg(config, "getConfigDir");
+		Object absolutePath = invokeNoArg(configDirectory, "getAbsolutePath");
+		if (!(absolutePath instanceof String)) {
+			throw new IllegalStateException("Lucee's configuration directory is unavailable for profiling recovery");
+		}
+		return new File((String) absolutePath, PROFILING_RECOVERY_FILE);
+	}
+
+	private static boolean readPersistedExecutionLogEnabled(Object config, ClassLoader luceeLoader) throws Exception {
+		Object configAdmin = createConfigAdmin(config, luceeLoader);
+		Object root = readField(configAdmin, "root");
+		Class<?> configUtilClass = luceeLoader.loadClass("lucee.runtime.config.ConfigUtil");
+		Method getAsStruct = findMethod(configUtilClass, "getAsStruct", 2, String.class, root.getClass());
+		Object executionLog = invokeMethod(getAsStruct, null, "executionLog", root);
+		if (executionLog == null) {
+			return false;
+		}
+		Class<?> configFactoryClass = luceeLoader.loadClass("lucee.runtime.config.ConfigFactoryImpl");
+		Method getAttribute = findMethod(configFactoryClass, "getAttr", 3, config.getClass(), executionLog.getClass(), String.class);
+		Object enabled = invokeMethod(getAttribute, null, config, executionLog, "enabled");
+		if (enabled == null) {
+			return false;
+		}
+		if (enabled instanceof Boolean) {
+			return (Boolean) enabled;
+		}
+		if ("true".equalsIgnoreCase(enabled.toString())) {
+			return true;
+		}
+		if ("false".equalsIgnoreCase(enabled.toString())) {
+			return false;
+		}
+		throw new IllegalStateException("Persisted Lucee execution-log enabled setting is not a boolean");
+	}
+
+	private static Object readField(Object instance, String fieldName) throws Exception {
+		Class<?> current = instance.getClass();
+		while (current != null) {
+			try {
+				Field field = current.getDeclaredField(fieldName);
+				field.setAccessible(true);
+				return field.get(instance);
+			} catch (NoSuchFieldException e) {
+				current = current.getSuperclass();
+			}
+		}
+		throw new NoSuchFieldException("Unable to find Lucee configuration field " + fieldName);
+	}
+
+	private static Method findMethod(Class<?> type, String name, int parameterCount, Class<?>... arguments) throws NoSuchMethodException {
+		List<Method> methods = new ArrayList<>();
+		for (Method method : type.getMethods()) {
+			methods.add(method);
+		}
+		for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+			for (Method method : current.getDeclaredMethods()) {
+				methods.add(method);
+			}
+		}
+		for (Method method : methods) {
+			if (!name.equals(method.getName()) || method.getParameterTypes().length != parameterCount) {
+				continue;
+			}
+			Class<?>[] parameters = method.getParameterTypes();
+			boolean matches = true;
+			for (int i = 0; i < arguments.length; i++) {
+				if (!parameters[i].isAssignableFrom(arguments[i])) {
+					matches = false;
+					break;
+				}
+			}
+			if (matches) {
+				method.setAccessible(true);
+				return method;
+			}
+		}
+		throw new NoSuchMethodException("Unable to find compatible " + type.getName() + "." + name);
+	}
+
+	private static void writeProfilingRecoveryRecord(File recoveryFile, String loggerClass, boolean enabled) throws IOException {
+		Properties properties = new Properties();
+		properties.setProperty("loggerClass", loggerClass);
+		properties.setProperty("argumentsEmpty", "true");
+		properties.setProperty("enabled", Boolean.toString(enabled));
+		Path recoveryPath = recoveryFile.toPath();
+		Path directory = recoveryPath.getParent();
+		Files.createDirectories(directory);
+		Path temporary = Files.createTempFile(directory, recoveryFile.getName(), ".tmp");
+		try {
+			try (FileOutputStream output = new FileOutputStream(temporary.toFile())) {
+				properties.store(output, "luceedebug profiling execution-log recovery");
+				output.getFD().sync();
+			}
+			try {
+				Files.move(temporary, recoveryPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+			} catch (AtomicMoveNotSupportedException e) {
+				Files.move(temporary, recoveryPath, StandardCopyOption.REPLACE_EXISTING);
+			}
+		} finally {
+			Files.deleteIfExists(temporary);
+		}
+	}
+
+	private static RecoveryRecord readProfilingRecoveryRecord(File recoveryFile) throws IOException {
+		Properties properties = new Properties();
+		try (FileInputStream input = new FileInputStream(recoveryFile)) {
+			properties.load(input);
+		}
+		String loggerClass = properties.getProperty("loggerClass");
+		String argumentsEmpty = properties.getProperty("argumentsEmpty");
+		String enabled = properties.getProperty("enabled");
+		if (!"lucee.runtime.engine.DebuggerExecutionLog".equals(loggerClass)
+			|| !"true".equalsIgnoreCase(argumentsEmpty)
+			|| !("true".equalsIgnoreCase(enabled) || "false".equalsIgnoreCase(enabled))) {
+			throw new IOException("Invalid profiling execution-log recovery record");
+		}
+		return new RecoveryRecord(loggerClass, Boolean.parseBoolean(enabled));
+	}
+
+	private static final class RecoveryRecord {
+		private final String loggerClass;
+		private final boolean enabled;
+
+		private RecoveryRecord(String loggerClass, boolean enabled) {
+			this.loggerClass = loggerClass;
+			this.enabled = enabled;
 		}
 	}
 

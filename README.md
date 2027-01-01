@@ -146,6 +146,10 @@ Only requests begun after capture starts are included. The collector retains at 
 
 The collector temporarily delegates Lucee's default `DebuggerExecutionLog` and restores it when the session ends. If the current logger or query APIs cannot be safely verified, profiling start fails rather than replacing a custom logger or changing global debugging settings unsafely. If Lucee's per-request query data cannot be copied before release, the capture fails and a snapshot returns a DAP error without emitting an event.
 
+**Operational warning:** Native DAP attach may persist the profiler as the server-wide execution log and reload Lucee's configuration, which can trigger template recompilation across the server. Before changing that setting, the extension writes a recovery record named `.luceedebug-execution-log-recovery.properties` in Lucee's configuration directory; it contains the previous default logger and the persisted enabled state, not captured SQL. On startup, before checking whether the DAP server is enabled, the extension detects this record and restores the saved setting if the active logger still matches the profiler. The record is removed only after the restored logger is verified. Normal capture stop does not change the execution-log setting; disconnect and extension shutdown attempt restoration as before.
+
+If the execution log was changed independently while profiling was active, startup leaves that current configuration untouched and retains the recovery record rather than overwriting the administrator's change. A corrupt or inaccessible record also fails closed and leaves the profiler installation in place; check the debugger log, review the record and current execution-log configuration, and restore the intended logger/enabled state through Lucee's configuration management. Keep a backup of the server execution-log configuration before attaching, especially when administrators may edit it during a session.
+
 ### Path Transforms
 
 `pathTransforms` maps between IDE paths and Lucee server paths. This is needed when your IDE sees files at different paths than Lucee does (e.g., Docker containers, remote servers).
