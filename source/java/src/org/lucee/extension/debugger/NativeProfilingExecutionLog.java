@@ -23,22 +23,29 @@ public final class NativeProfilingExecutionLog implements ExecutionLogPro {
 		try {
 			Class<?> delegateClass = Class.forName(DELEGATE_CLASS, true, getClass().getClassLoader());
 			delegate = (ExecutionLogPro) delegateClass.getDeclaredConstructor().newInstance();
-			Method maybeLineBased;
-			try {
-				maybeLineBased = delegateClass.getMethod("isLineBased");
-			} catch (NoSuchMethodException e) {
-				maybeLineBased = null;
-			}
-			lineBasedMethod = maybeLineBased;
+			lineBasedMethod = getLineBasedMethod(delegateClass);
 		} catch (Exception e) {
 			throw new IllegalStateException("Lucee's native debugger execution log cannot be delegated safely", e);
+		}
+	}
+
+	NativeProfilingExecutionLog(ExecutionLogPro delegate) {
+		this.delegate = delegate;
+		lineBasedMethod = getLineBasedMethod(delegate.getClass());
+	}
+
+	private static Method getLineBasedMethod(Class<?> delegateClass) {
+		try {
+			return delegateClass.getMethod("isLineBased");
+		} catch (NoSuchMethodException e) {
+			return null;
 		}
 	}
 
 	@Override
 	public boolean isLineBased() {
 		if (lineBasedMethod == null) {
-			return true;
+			return false;
 		}
 		Object result = invoke(lineBasedMethod);
 		return Boolean.TRUE.equals(result);
@@ -69,27 +76,17 @@ public final class NativeProfilingExecutionLog implements ExecutionLogPro {
 	@Override
 	public void start(int pos, String id) {
 		delegate.start(pos, id);
+		if (recording != null && isLineBased()) {
+			recording.startSpan(sourcePath(pageContext), pos, id, System.nanoTime());
+		}
 	}
 
 	@Override
 	public void end(int pos, String id) {
+		if (recording != null && isLineBased()) {
+			recording.endSpan(sourcePath(pageContext), pos, id, System.nanoTime());
+		}
 		delegate.end(pos, id);
-	}
-
-	@Override
-	public void start(int pos, int line, String id) {
-		delegate.start(pos, line, id);
-		if (recording != null) {
-			recording.startSpan(sourcePath(pageContext), line, id, System.nanoTime());
-		}
-	}
-
-	@Override
-	public void end(int pos, int line, String id) {
-		if (recording != null) {
-			recording.endSpan(sourcePath(pageContext), line, id, System.nanoTime());
-		}
-		delegate.end(pos, line, id);
 	}
 
 	private Object invoke(Method method, Object... args) {
