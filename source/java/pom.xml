@@ -166,6 +166,11 @@
 						<manifest>
 							<addClasspath>true</addClasspath>
 						</manifest>
+						<manifestEntries>
+							<Bundle-Name>debugger.extension</Bundle-Name>
+							<Bundle-SymbolicName>debugger.extension</Bundle-SymbolicName>
+							<Bundle-Version>${revision}</Bundle-Version>
+						</manifestEntries>
 					</archive>
 				</configuration>
 			</plugin>
